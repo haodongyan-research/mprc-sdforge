@@ -117,29 +117,29 @@ def hash_file(
 
 def inspect_image(path: Path) -> dict:
     try:
-        before = path.stat()
+        handle = path.open("rb", buffering=0)
     except OSError as error:
         raise SdForgeError(f"Cannot read image: {path}") from error
-    if not stat.S_ISREG(before.st_mode):
-        raise SdForgeError(f"Image is not a regular file: {path}")
-    if before.st_size < SECTOR:
-        raise SdForgeError("The image is empty or smaller than one disk sector")
-    with path.open("rb", buffering=0) as handle:
+    with handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise SdForgeError(f"Image is not a regular file: {path}")
+        if before.st_size < SECTOR:
+            raise SdForgeError("The image is empty or smaller than one disk sector")
         header = handle.read(SECTOR)
-        after = os.fstat(handle.fileno())
-    if file_fingerprint(before) != file_fingerprint(after):
-        raise SdForgeError("Image changed while its partition table was read")
-    layout = parse_mbr(header, before.st_size)
-    partitions = layout.partitions
-    boot = partitions[0]
-    rootfs = partitions[-1]
-    with path.open("rb", buffering=0) as handle:
+        after_header = os.fstat(handle.fileno())
+        if file_fingerprint(before) != file_fingerprint(after_header):
+            raise SdForgeError("Image changed while its partition table was read")
+        layout = parse_mbr(header, before.st_size)
+        partitions = layout.partitions
+        boot = partitions[0]
+        rootfs = partitions[-1]
         handle.seek(boot.start * SECTOR)
         fat_header = handle.read(SECTOR)
         handle.seek(rootfs.start * SECTOR + 1024)
         ext4_header = handle.read(1024)
-        after = os.fstat(handle.fileno())
-    if file_fingerprint(before) != file_fingerprint(after):
+        after_fs = os.fstat(handle.fileno())
+    if file_fingerprint(before) != file_fingerprint(after_fs):
         raise SdForgeError("Image changed while its filesystems were inspected")
     bytes_per_sector = (
         int.from_bytes(fat_header[11:13], "little") if len(fat_header) >= 13 else 0
