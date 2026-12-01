@@ -98,7 +98,12 @@ def destination_is_source(image: Path, device: Device) -> bool:
         except OSError:
             return False
         target_name = Path(device.path).name
-        if os.major(source.st_dev) != 0:
+        if (
+            os.name == "posix"
+            and hasattr(os, "major")
+            and hasattr(os, "minor")
+            and os.major(source.st_dev) != 0
+        ):
             from .linux import linux_backing_disks
 
             backing = linux_backing_disks(
@@ -111,7 +116,8 @@ def destination_is_source(image: Path, device: Device) -> bool:
                 target_stat = Path(candidate).stat()
             except OSError:
                 continue
-            if target_stat.st_rdev and source.st_dev == target_stat.st_rdev:
+            target_rdev = getattr(target_stat, "st_rdev", 0)
+            if target_rdev and source.st_dev == target_rdev:
                 return True
         return False
     return False
