@@ -71,10 +71,12 @@ Host {TEST_SERVER}
 """,
         encoding="utf-8",
     )
+    import json
+
     settings = tmp_path / ".config/Code/User/settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text(
-        f'{{\n  // custom ssh config\n  "remote.SSH.configFile": "{custom_cfg}",\n}}\n',
+        f'{{\n  // custom ssh config\n  "remote.SSH.configFile": {json.dumps(str(custom_cfg))},\n}}\n',
         encoding="utf-8",
     )
 
@@ -170,9 +172,11 @@ Host mprc-lab
     assert "--partial" in ran[0]
     assert "--info=progress2" in ran[0]
     assert "--no-inc-recursive" in ran[0]
+    import shlex
+
     ssh_cmd = ran[0][ran[0].index("-e") + 1]
     assert "ClearAllForwardings=yes" in ssh_cmd
-    assert f"-F {cfg}" in ssh_cmd
+    assert f"-F {shlex.quote(str(cfg))}" in ssh_cmd
     assert ran[0][-2] == f"mprc-lab:{TEST_REMOTE}/"
 
 

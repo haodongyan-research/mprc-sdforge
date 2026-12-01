@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -148,6 +149,7 @@ def test_windows_source_on_target_drive():
     assert destination_is_source(image, target)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux block device major/minor test requires POSIX")
 def test_linux_source_on_different_scsi_disk_with_same_major_is_not_rejected(
     monkeypatch, tmp_path
 ):
@@ -188,6 +190,7 @@ def test_linux_source_on_different_scsi_disk_with_same_major_is_not_rejected(
     assert not destination_is_source(image, target)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux block device major/minor test requires POSIX")
 def test_linux_source_on_target_disk_partition_is_rejected(monkeypatch, tmp_path):
     import os
     from sdcard_forge import linux

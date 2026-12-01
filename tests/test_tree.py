@@ -43,7 +43,8 @@ def test_install_copies_directory_contents_and_preserves_metadata(tmp_path):
     assert (destination / "readckpt.riscv").read_bytes() == b"\x7fELF\x00payload"
     assert (destination / "extract_rate" / "input.dat").read_bytes() == b"data"
     assert not (destination / "bishe").exists()
-    assert stat.S_IMODE((destination / "run.sh").stat().st_mode) == 0o751
+    if os.name != "nt":
+        assert stat.S_IMODE((destination / "run.sh").stat().st_mode) == 0o751
     assert os.readlink(destination / "current") == "readckpt.riscv"
     assert installation.report() == {
         **manifest.to_dict(),
@@ -178,23 +179,27 @@ def test_manifest_detects_content_mode_size_type_and_path_changes(tmp_path):
     with pytest.raises(VerificationError, match="entry differs"):
         compare_trees(expected, scan_tree(source))
     (source / "run.sh").write_text("#!/bin/sh\necho ready\n")
-    (source / "run.sh").chmod(0o700)
-    with pytest.raises(VerificationError, match="entry differs"):
-        compare_trees(expected, scan_tree(source))
-    (source / "run.sh").chmod(0o751)
+    if os.name != "nt":
+        (source / "run.sh").chmod(0o700)
+        with pytest.raises(VerificationError, match="entry differs"):
+            compare_trees(expected, scan_tree(source))
+        (source / "run.sh").chmod(0o751)
     (source / "extra").write_text("extra")
     with pytest.raises(VerificationError, match="paths differ"):
         compare_trees(expected, scan_tree(source))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory mode bits require POSIX")
 def test_manifest_detects_root_mode_change(tmp_path):
     source = make_source(tmp_path)
-    expected = scan_tree(source)
     source.chmod(0o755)
+    expected = scan_tree(source)
+    source.chmod(0o700)
     with pytest.raises(VerificationError, match="root mode"):
         compare_trees(expected, scan_tree(source))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode bits require POSIX")
 def test_digest_changes_when_file_mode_changes(tmp_path):
     source = make_source(tmp_path)
     before = scan_tree(source).digest

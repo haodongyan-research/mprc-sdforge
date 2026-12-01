@@ -276,7 +276,8 @@ class TreeInstall:
         if self.backup and self.backup.exists():
             shutil.rmtree(self.backup)
         self.backup = None
-        os.sync()
+        if hasattr(os, "sync"):
+            os.sync()
 
     def rollback(self) -> None:
         if self.target.exists() and self.target.is_dir():

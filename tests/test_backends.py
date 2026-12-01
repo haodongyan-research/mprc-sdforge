@@ -424,17 +424,19 @@ def test_windows_wsl_copy_helper_matches_package_tree_digest(tmp_path):
     assert wsl_manifest.portable_digest == pkg_manifest.portable_digest
 
     # Verify normalize_drvfs_modes restores +x on ELF & shebang scripts and 0644 on data files
-    (source / "readckpt.riscv").chmod(0o644)
-    (source / "run.sh").chmod(0o644)
-    (source / "extract_rate" / "input.info").chmod(0o777)
-    helper.normalize_drvfs_modes(source)
-    assert stat.S_IMODE((source / "readckpt.riscv").stat().st_mode) == 0o755
-    assert stat.S_IMODE((source / "run.sh").stat().st_mode) == 0o755
-    assert stat.S_IMODE((source / "extract_rate" / "input.info").stat().st_mode) == 0o644
-    # portable_digest remains identical despite mode normalization
-    assert helper.scan_tree(source).portable_digest == pkg_manifest.portable_digest
+    if os.name != "nt":
+        (source / "readckpt.riscv").chmod(0o644)
+        (source / "run.sh").chmod(0o644)
+        (source / "extract_rate" / "input.info").chmod(0o777)
+        helper.normalize_drvfs_modes(source)
+        assert stat.S_IMODE((source / "readckpt.riscv").stat().st_mode) == 0o755
+        assert stat.S_IMODE((source / "run.sh").stat().st_mode) == 0o755
+        assert stat.S_IMODE((source / "extract_rate" / "input.info").stat().st_mode) == 0o644
+        # portable_digest remains identical despite mode normalization
+        assert helper.scan_tree(source).portable_digest == pkg_manifest.portable_digest
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux backend requires POSIX/fcntl")
 def test_linux_install_tree_mounts_checks_and_unmounts(monkeypatch, tmp_path):
     import shutil
     from sdcard_forge import linux
@@ -509,6 +511,7 @@ def test_linux_install_tree_mounts_checks_and_unmounts(monkeypatch, tmp_path):
     assert (backing / "root" / "bishe" / "input").read_bytes() == b"input"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux backend requires POSIX/fcntl")
 def test_linux_install_tree_never_rmtree_still_mounted_dir(monkeypatch, tmp_path):
     from sdcard_forge import linux
     from sdcard_forge.tree import scan_tree
@@ -562,6 +565,7 @@ def test_linux_install_tree_never_rmtree_still_mounted_dir(monkeypatch, tmp_path
     assert sentinel.read_text() == "do not delete"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux backend requires POSIX/fcntl")
 def test_linux_expand_allows_grown_partition2_mbr(monkeypatch, tmp_path, reference_image):
     import struct
     from sdcard_forge import linux
@@ -675,6 +679,7 @@ def test_linux_expand_allows_grown_partition2_mbr(monkeypatch, tmp_path, referen
         backend.expand(target, "img-sha", lambda msg: None)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux backend requires POSIX/fcntl")
 def test_linux_btrfs_pool_devices_finds_all_member_disks(tmp_path):
     from sdcard_forge.linux import _btrfs_pool_devices
 
@@ -707,6 +712,7 @@ def test_linux_btrfs_pool_devices_finds_all_member_disks(tmp_path):
     assert {"sda", "sda2", "sdb", "sdb2"} <= members
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux backend requires POSIX/fcntl")
 def test_linux_backing_disks_resolves_lvm_luks_slaves(tmp_path):
     from sdcard_forge.linux import linux_backing_disks
 
@@ -738,6 +744,7 @@ def test_linux_backing_disks_resolves_lvm_luks_slaves(tmp_path):
     assert {"dm-1", "dm-0", "sda3", "sda"} <= disks
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux backend requires POSIX/fcntl")
 def test_linux_open_read_unmounts_automounted_partitions_when_root(monkeypatch, tmp_path):
     from sdcard_forge import linux
 
@@ -759,6 +766,7 @@ def test_linux_open_read_unmounts_automounted_partitions_when_root(monkeypatch, 
     assert events == ["ensure", "unmount", "assert"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux backend requires POSIX/fcntl")
 def test_linux_assert_target_swaps_exact_node_match(monkeypatch, tmp_path):
     from sdcard_forge import linux
     from sdcard_forge.errors import SafetyError

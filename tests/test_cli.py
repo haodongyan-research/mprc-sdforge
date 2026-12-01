@@ -148,8 +148,10 @@ def test_burn_uses_bundled_default_assets_when_image_omitted(
     img_dir = repo / "assets/images"
     img_dir.mkdir(parents=True)
     default_img = img_dir / "debian-boom-stop_1.img"
-    # Symlink to avoid copying 1.5 GB sparse file
-    default_img.symlink_to(reference_image)
+    # Hardlink avoids copying 1.5 GB sparse file and works without admin on Windows
+    import os
+
+    os.link(reference_image, default_img)
     bishe = repo / "assets/bishe"
     bishe.mkdir(parents=True)
     (bishe / "readckpt.riscv").write_bytes(b"elf")
