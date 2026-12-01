@@ -31,14 +31,13 @@ raw-disk I/O for writing. Before writing, it:
 - brings the disk online again.
 
 Expansion and the optional directory-copy stage are performed inside WSL 2.
-The WSL helpers need Python 3,
-`util-linux`, `e2fsprogs`, and `udevadm` (provided by the `systemd` package on
-Ubuntu/Debian distributions). Install them as root:
+The WSL helpers need Python 3, `util-linux`, `parted`, `fdisk`, and `e2fsprogs`.
+Install them as root:
 
 ```powershell
 wsl --install
 wsl -u root -- apt update
-wsl -u root -- apt install -y python3 util-linux e2fsprogs systemd
+wsl -u root -- apt install -y python3 util-linux parted fdisk e2fsprogs
 ```
 
 The helper locates the newly attached disk by capacity, checks the expected MBR

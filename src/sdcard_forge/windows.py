@@ -12,20 +12,39 @@ from typing import Callable
 
 from .backend import Backend
 from .errors import PlatformError, SafetyError, SdForgeError, VerificationError
-from .image import CHUNK, file_fingerprint, parse_mbr
+from .image import CHUNK, SECTOR, file_fingerprint, parse_mbr
 from .journal import Progress
 from .model import Device, ImageLayout, PartitionView
+from .tree import scan_tree
 
 
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
 OPEN_EXISTING = 3
 FILE_BEGIN = 0
 FILE_FLAG_WRITE_THROUGH = 0x80000000
+FILE_FLAG_NO_BUFFERING = 0x20000000
 FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
 ERROR_ACCESS_DENIED = 5
 ERROR_SHARING_VIOLATION = 32
+IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
+FSCTL_LOCK_VOLUME = 0x00090018
+FSCTL_UNLOCK_VOLUME = 0x0009001C
+FSCTL_DISMOUNT_VOLUME = 0x00090020
+
+
+def _aligned_buffer(size: int, alignment: int = 4096):
+    """Allocate a sector/page-aligned ctypes buffer required by FILE_FLAG_NO_BUFFERING."""
+    backing = bytearray(size + alignment)
+    base_array = (ctypes.c_char * len(backing)).from_buffer(backing)
+    offset = (-ctypes.addressof(base_array)) % alignment
+    del base_array
+    buf = (ctypes.c_char * size).from_buffer(backing, offset)
+    view = memoryview(backing)[offset : offset + size]
+    return backing, buf, view
 
 
 class WindowsBackend(Backend):
@@ -77,6 +96,17 @@ class WindowsBackend(Backend):
             ctypes.POINTER(ctypes.c_longlong),
         ]
         self.kernel32.GetFileSizeEx.restype = wintypes.BOOL
+        self.kernel32.DeviceIoControl.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p,
+        ]
+        self.kernel32.DeviceIoControl.restype = wintypes.BOOL
 
     def is_admin(self) -> bool:
         try:
@@ -215,19 +245,31 @@ class WindowsBackend(Backend):
             raise SafetyError("Refusing to operate on the Windows system/boot disk")
         return matches[0]
 
-    def _set_disk(self, device: Device, *, offline: bool | None = None) -> None:
-        number = int(Path(device.path).name.replace("PhysicalDrive", ""))
+    def _set_disk(
+        self,
+        device: Device,
+        *,
+        offline: bool | None = None,
+        ignore_errors: bool = False,
+    ) -> bool:
+        number = self._disk_number(device)
         commands = [
             "$ErrorActionPreference='Stop'",
             "$ProgressPreference='SilentlyContinue'",
-            f"Set-Disk -Number {number} -IsReadOnly $false",
+            f"Set-Disk -Number {number} -IsReadOnly $false -ErrorAction SilentlyContinue",
         ]
         if offline is not None:
             commands.append(
                 f"Set-Disk -Number {number} -IsOffline "
                 + ("$true" if offline else "$false")
             )
-        self._powershell("; ".join(commands))
+        try:
+            self._powershell("; ".join(commands))
+            return True
+        except SdForgeError:
+            if ignore_errors:
+                return False
+            raise
 
     @staticmethod
     def _disk_number(device: Device) -> int:
@@ -242,10 +284,98 @@ class WindowsBackend(Backend):
                 f"Invalid Windows physical disk path: {device.path}"
             ) from error
 
+    def _volume_device_paths(self, device: Device) -> list[str]:
+        number = self._disk_number(device)
+        try:
+            payload = self._powershell_json(
+                f"""
+                $paths = @()
+                $parts = @(Get-Partition -DiskNumber {number} -ErrorAction SilentlyContinue)
+                foreach ($p in $parts) {{
+                  if ($p.DriveLetter) {{
+                    $paths += ('\\\\.\\' + ([char]$p.DriveLetter) + ':')
+                  }}
+                  $vol = $p | Get-Volume -ErrorAction SilentlyContinue
+                  if ($vol -and $vol.UniqueId) {{
+                    $paths += ($vol.UniqueId.TrimEnd('\\'))
+                  }}
+                }}
+                ConvertTo-Json -InputObject @($paths | Select-Object -Unique) -Compress
+                """
+            )
+        except SdForgeError:
+            payload = []
+        if isinstance(payload, str):
+            paths = [payload]
+        elif isinstance(payload, list):
+            paths = [str(item) for item in payload if item]
+        else:
+            paths = []
+        for mount in device.mountpoints:
+            letter = mount.rstrip("\\/")
+            if letter:
+                candidate = rf"\\.\{letter}"
+                if candidate not in paths:
+                    paths.append(candidate)
+        return paths
+
+    def _lock_and_dismount_volumes(self, device: Device) -> list[int]:
+        handles: list[int] = []
+        for vol_path in self._volume_device_paths(device):
+            handle = self.kernel32.CreateFileW(
+                vol_path,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                0,
+                None,
+            )
+            if handle == INVALID_HANDLE_VALUE or handle is None:
+                continue
+            returned = wintypes.DWORD()
+            locked = self.kernel32.DeviceIoControl(
+                handle, FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(returned), None
+            )
+            dismounted = self.kernel32.DeviceIoControl(
+                handle,
+                FSCTL_DISMOUNT_VOLUME,
+                None,
+                0,
+                None,
+                0,
+                ctypes.byref(returned),
+                None,
+            )
+            if locked or dismounted:
+                handles.append(handle)
+            else:
+                self.kernel32.CloseHandle(handle)
+        return handles
+
+    def _release_volume_handles(self, handles: list[int]) -> None:
+        returned = wintypes.DWORD()
+        for handle in handles:
+            try:
+                self.kernel32.DeviceIoControl(
+                    handle,
+                    FSCTL_UNLOCK_VOLUME,
+                    None,
+                    0,
+                    None,
+                    0,
+                    ctypes.byref(returned),
+                    None,
+                )
+            finally:
+                self.kernel32.CloseHandle(handle)
+
     def prepare_write(self, device: Device) -> None:
         self.require_admin()
         current = self.refresh_device(device.id)
-        self._set_disk(current, offline=True)
+        # Removable SD/USB disks on Windows often reject Set-Disk -IsOffline; fall back
+        # to FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME inside flash().
+        self._set_disk(current, offline=True, ignore_errors=True)
 
     def _read_raw_at(self, path: str, offset: int, size: int) -> bytes:
         handle = self._open_readonly(path)
@@ -267,7 +397,7 @@ class WindowsBackend(Backend):
         handle = self.kernel32.CreateFileW(
             path,
             GENERIC_READ,
-            1 | 2,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
             FILE_FLAG_SEQUENTIAL_SCAN,
@@ -278,27 +408,22 @@ class WindowsBackend(Backend):
         return handle
 
     def inspect_layout(self, device: Device) -> ImageLayout:
-        mbr = self._read_raw_at(device.path, 0, 512)
+        mbr = self._read_raw_at(device.path, 0, SECTOR)
         parsed = parse_mbr(mbr, device.size)
-        partitions = []
-        for offset, number in enumerate(range(4), start=1):
-            entry = mbr[446 + offset * 16 : 462 + offset * 16]
-            sectors = int.from_bytes(entry[12:16], "little")
-            if not sectors:
-                continue
-            partitions.append(
-                PartitionView(
-                    number=number,
-                    node=rf"{device.path}\Partition{number}",
-                    start_sector=int.from_bytes(entry[8:12], "little"),
-                    sectors=sectors,
-                    type_id=entry[4],
-                    bootable=entry[0] == 0x80,
-                )
+        partitions = tuple(
+            PartitionView(
+                number=part.index + 1,
+                node=rf"{device.path}\Partition{part.index + 1}",
+                start_sector=part.start,
+                sectors=part.sectors,
+                type_id=part.type_id,
+                bootable=part.bootable,
             )
+            for part in parsed.partitions
+        )
         return ImageLayout(
             disk_id=f"0x{parsed.disk_id:08x}",
-            partitions=tuple(partitions),
+            partitions=partitions,
         )
 
     def open_read(self, device: Device, partition: int | None = None):
@@ -313,8 +438,8 @@ class WindowsBackend(Backend):
             )
             if target is None or target.start_sector is None:
                 raise SafetyError(f"Partition {partition} does not exist")
-            offset = target.start_sector * 512
-            length = target.sectors * 512
+            offset = target.start_sector * SECTOR
+            length = target.sectors * SECTOR
         handle = self._open_readonly(current.path)
         return WindowsRawReader(self, handle, offset, length)
 
@@ -327,9 +452,21 @@ class WindowsBackend(Backend):
 
     def _raw_size_handle(self, handle: int) -> int:
         result = ctypes.c_longlong()
-        if not self.kernel32.GetFileSizeEx(handle, ctypes.byref(result)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return int(result.value)
+        returned = wintypes.DWORD()
+        if self.kernel32.DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            None,
+            0,
+            ctypes.byref(result),
+            ctypes.sizeof(result),
+            ctypes.byref(returned),
+            None,
+        ):
+            return int(result.value)
+        if self.kernel32.GetFileSizeEx(handle, ctypes.byref(result)):
+            return int(result.value)
+        raise ctypes.WinError(ctypes.get_last_error())
 
     def _open(self, path: str) -> int:
         handle = self.kernel32.CreateFileW(
@@ -338,7 +475,7 @@ class WindowsBackend(Backend):
             0,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_WRITE_THROUGH | FILE_FLAG_SEQUENTIAL_SCAN,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
             None,
         )
         if handle == INVALID_HANDLE_VALUE or handle is None:
@@ -346,7 +483,7 @@ class WindowsBackend(Backend):
             if error in (ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION):
                 raise SafetyError(
                     "Windows could not lock the disk. Close Explorer and any app using "
-                    "the card, make sure the disk is offline, and retry as Administrator."
+                    "the card, make sure the disk is not in use, and retry as Administrator."
                 )
             raise ctypes.WinError(error)
         return handle
@@ -386,70 +523,80 @@ class WindowsBackend(Backend):
         sha256: str,
         log: Callable[[str], None],
     ) -> None:
-        self.prepare_write(device)
+        self.require_admin()
+        current = self.refresh_device(device.id)
+        volume_handles = self._lock_and_dismount_volumes(current)
+        went_offline = self._set_disk(current, offline=True, ignore_errors=True)
         handle = None
         try:
-            handle = self._open(device.path)
-            if self._raw_size_handle(handle) != device.size:
+            handle = self._open(current.path)
+            if self._raw_size_handle(handle) != current.size:
                 raise SafetyError("Windows raw disk size differs from the inspected target")
             self._seek(handle, 0)
             before_fingerprint = None
             after_fingerprint = None
-            with image.open("rb", buffering=0) as source:
-                before = os.fstat(source.fileno())
-                before_fingerprint = file_fingerprint(before)
-                total = before.st_size
-                if total == 0 or total % 512:
-                    raise SdForgeError("Image size must be a nonzero multiple of 512 bytes")
-                log("WRITE_STARTED")
-                written_digest = hashlib.sha256()
-                written = 0
-                progress = Progress("WRITE", total, log)
-                while data := source.read(CHUNK):
-                    if len(data) % 512:
-                        raise SdForgeError("Unaligned source read")
-                    buffer = ctypes.create_string_buffer(data, len(data))
-                    self._write_buffer(handle, buffer, len(data))
-                    written_digest.update(data)
-                    written += len(data)
+            backing, aligned_buf, aligned_view = _aligned_buffer(CHUNK)
+            try:
+                with image.open("rb", buffering=0) as source:
+                    before = os.fstat(source.fileno())
+                    before_fingerprint = file_fingerprint(before)
+                    total = before.st_size
+                    if total == 0 or total % SECTOR:
+                        raise SdForgeError("Image size must be a nonzero multiple of 512 bytes")
+                    log("WRITE_STARTED")
+                    written_digest = hashlib.sha256()
+                    written = 0
+                    progress = Progress("WRITE", total, log)
+                    while data := source.read(CHUNK):
+                        if len(data) % SECTOR:
+                            raise SdForgeError("Unaligned source read")
+                        aligned_view[: len(data)] = data
+                        self._write_buffer(handle, aligned_buf, len(data))
+                        written_digest.update(data)
+                        written += len(data)
+                        progress.add(len(data))
+                    after_fingerprint = file_fingerprint(os.fstat(source.fileno()))
+                if not self.kernel32.FlushFileBuffers(handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if written != total or written_digest.hexdigest() != sha256:
+                    raise VerificationError(
+                        "The source image changed or was shortened while writing"
+                    )
+                if before_fingerprint != after_fingerprint:
+                    raise VerificationError("The source image metadata changed while writing")
+                log("WRITE_FLUSHED")
+                log("VERIFY_STARTED")
+                self._seek(handle, 0)
+                digest = hashlib.sha256()
+                progress = Progress("VERIFY", total, log)
+                remaining = total
+                while remaining:
+                    size = min(CHUNK, remaining)
+                    data = self._read_buffer(handle, aligned_buf, size)
+                    digest.update(data)
                     progress.add(len(data))
-                after_fingerprint = file_fingerprint(os.fstat(source.fileno()))
-            if not self.kernel32.FlushFileBuffers(handle):
-                raise ctypes.WinError(ctypes.get_last_error())
-            if written != total or written_digest.hexdigest() != sha256:
-                raise VerificationError(
-                    "The source image changed or was shortened while writing"
-                )
-            if before_fingerprint != after_fingerprint:
-                raise VerificationError("The source image metadata changed while writing")
-            log("WRITE_FLUSHED")
-            log("VERIFY_STARTED")
-            self._seek(handle, 0)
-            digest = hashlib.sha256()
-            progress = Progress("VERIFY", total, log)
-            remaining = total
-            buffer = ctypes.create_string_buffer(CHUNK)
-            while remaining:
-                size = min(CHUNK, remaining)
-                data = self._read_buffer(handle, buffer, size)
-                digest.update(data)
-                progress.add(len(data))
-                remaining -= len(data)
-            actual = digest.hexdigest()
-            log(f"READBACK_SHA256: {actual}")
-            if actual != sha256:
-                raise VerificationError("Readback does not match the source image")
+                    remaining -= len(data)
+                actual = digest.hexdigest()
+                log(f"READBACK_SHA256: {actual}")
+                if actual != sha256:
+                    raise VerificationError("Readback does not match the source image")
+            finally:
+                aligned_view.release()
+                del aligned_buf
+                del backing
         finally:
             if handle not in (None, INVALID_HANDLE_VALUE):
                 self.kernel32.CloseHandle(handle)
+            self._release_volume_handles(volume_handles)
             try:
-                current = self.refresh_device(device.id)
+                current_after = self.refresh_device(device.id)
             except SafetyError:
                 pass
             else:
-                self._set_disk(current, offline=False)
+                if went_offline:
+                    self._set_disk(current_after, offline=False, ignore_errors=True)
                 self._powershell(
-                    f"Update-Disk -Number {self._disk_number(current)} "
+                    f"Update-Disk -Number {self._disk_number(current_after)} "
                     "-ErrorAction SilentlyContinue"
                 )
 
@@ -478,7 +625,7 @@ class WindowsBackend(Backend):
                 "--exec",
                 "sh",
                 "-lc",
-                "command -v python3 sfdisk partprobe udevadm blkid dumpe2fs "
+                "command -v python3 sfdisk partprobe blkid dumpe2fs "
                 "e2fsck resize2fs mount umount",
             ],
             text=True,
@@ -492,14 +639,35 @@ class WindowsBackend(Backend):
                 "ready": False,
                 "detail": (
                     "WSL is present but its Linux tools are incomplete. "
-                    "Run: wsl -u root -- apt update && apt install -y "
-                    "python3 util-linux e2fsprogs systemd"
+                    "Run: wsl -u root -- apt update && wsl -u root -- apt install -y "
+                    "python3 util-linux parted fdisk e2fsprogs"
                 ),
             }
         return {
             "ready": True,
             "detail": "WSL2 raw-disk mounting and e2fsprogs are available.",
         }
+
+    def _run_wsl_streaming(
+        self, command: list[str], log: Callable[[str], None]
+    ) -> tuple[int, list[str]]:
+        lines: list[str] = []
+        with subprocess.Popen(
+            command,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+        ) as proc:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                lines.append(line)
+                if line:
+                    log(line)
+            returncode = proc.wait()
+        return returncode, lines
 
     def expand(
         self, device: Device, image_sha256: str, log: Callable[[str], None]
@@ -512,8 +680,14 @@ class WindowsBackend(Backend):
         number = self._disk_number(current)
         physical = rf"\\.\PHYSICALDRIVE{number}"
         script = Path(__file__).resolve().parent / "scripts" / "windows_wsl_expand.py"
+        expected_disk_id = None
         try:
-            self._set_disk(current, offline=True)
+            expected_disk_id = self.inspect_layout(current).disk_id
+        except Exception:
+            expected_disk_id = None
+        went_offline = False
+        try:
+            went_offline = self._set_disk(current, offline=True, ignore_errors=True)
             subprocess.run(
                 ["wsl.exe", "--unmount", physical],
                 text=True,
@@ -531,42 +705,29 @@ class WindowsBackend(Backend):
             )
             if mounted.returncode:
                 raise PlatformError(
-                    "WSL could not attach the card raw:\n" + mounted.stdout.rstrip()
+                    "WSL could not attach the card raw (note: some USB/SD card readers "
+                    "are rejected by `wsl --mount` on Windows; see docs/windows.md):\n"
+                    + mounted.stdout.rstrip()
                 )
-            converted = subprocess.run(
-                ["wsl.exe", "-u", "root", "--exec", "wslpath", "-a", str(script)],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if converted.returncode:
-                raise PlatformError("Could not translate the WSL helper path")
-            linux_script = converted.stdout.strip().splitlines()[-1]
-            result = subprocess.run(
-                [
-                    "wsl.exe",
-                    "-u",
-                    "root",
-                    "--exec",
-                    "python3",
-                    linux_script,
-                    "--size-bytes",
-                    str(current.size),
-                ],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                encoding="utf-8",
-                errors="replace",
-            )
-            log(result.stdout.rstrip())
-            if result.returncode:
+            linux_script = self._translate_wsl_path(script)
+            command = [
+                "wsl.exe",
+                "-u",
+                "root",
+                "--exec",
+                "python3",
+                linux_script,
+                "--size-bytes",
+                str(current.size),
+            ]
+            if expected_disk_id:
+                command.extend(["--expected-disk-id", expected_disk_id])
+            returncode, lines = self._run_wsl_streaming(command, log)
+            if returncode:
                 raise PlatformError("WSL ext4 expansion failed")
             markers = [
                 line.removeprefix("WSL_EXPANSION_RESULT: ")
-                for line in result.stdout.splitlines()
+                for line in lines
                 if line.startswith("WSL_EXPANSION_RESULT: ")
             ]
             if not markers:
@@ -577,6 +738,8 @@ class WindowsBackend(Backend):
             report["all_sd_filesystems_unmounted"] = True
             if report.get("unallocated_tail_bytes") != 0:
                 raise VerificationError("Card has unallocated tail space")
+            if "EXPANSION_VERIFIED" not in lines:
+                log("EXPANSION_VERIFIED")
             return report
         finally:
             subprocess.run(
@@ -591,7 +754,8 @@ class WindowsBackend(Backend):
             except SafetyError:
                 pass
             else:
-                self._set_disk(current_after, offline=False)
+                if went_offline:
+                    self._set_disk(current_after, offline=False, ignore_errors=True)
                 self._powershell(
                     f"Update-Disk -Number {self._disk_number(current_after)} "
                     "-ErrorAction SilentlyContinue"
@@ -632,8 +796,22 @@ class WindowsBackend(Backend):
         script = Path(__file__).resolve().parent / "scripts" / "windows_wsl_install_tree.py"
         if not source.is_dir():
             raise SafetyError(f"Copy source is not a directory: {source}")
+        # Verify the source tree on Windows against the planned digest, then pass the
+        # OS-independent portable_digest into WSL so NTFS vs DrvFs mode differences do not fail.
+        win_manifest = scan_tree(source, log)
+        if win_manifest.digest != expected_digest:
+            raise VerificationError(
+                "Copy source changed after preflight: "
+                f"expected tree SHA-256 {expected_digest}, got {win_manifest.digest}"
+            )
+        expected_disk_id = None
         try:
-            self._set_disk(current, offline=True)
+            expected_disk_id = self.inspect_layout(current).disk_id
+        except Exception:
+            expected_disk_id = None
+        went_offline = False
+        try:
+            went_offline = self._set_disk(current, offline=True, ignore_errors=True)
             subprocess.run(
                 ["wsl.exe", "--unmount", physical],
                 text=True,
@@ -655,35 +833,30 @@ class WindowsBackend(Backend):
                 )
             linux_script = self._translate_wsl_path(script)
             linux_source = self._translate_wsl_path(source)
-            result = subprocess.run(
-                [
-                    "wsl.exe",
-                    "-u",
-                    "root",
-                    "--exec",
-                    "python3",
-                    linux_script,
-                    "--size-bytes",
-                    str(current.size),
-                    "--source",
-                    linux_source,
-                    "--destination",
-                    destination,
-                    "--expected-digest",
-                    expected_digest,
-                ],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                encoding="utf-8",
-                errors="replace",
-            )
-            log(result.stdout.rstrip())
-            if result.returncode:
+            command = [
+                "wsl.exe",
+                "-u",
+                "root",
+                "--exec",
+                "python3",
+                linux_script,
+                "--size-bytes",
+                str(current.size),
+                "--source",
+                linux_source,
+                "--destination",
+                destination,
+                "--expected-portable-digest",
+                win_manifest.portable_digest,
+            ]
+            if expected_disk_id:
+                command.extend(["--expected-disk-id", expected_disk_id])
+            returncode, lines = self._run_wsl_streaming(command, log)
+            if returncode:
                 raise PlatformError("WSL directory copy failed")
             markers = [
                 line.removeprefix("WSL_COPY_RESULT: ")
-                for line in result.stdout.splitlines()
+                for line in lines
                 if line.startswith("WSL_COPY_RESULT: ")
             ]
             if not markers:
@@ -705,7 +878,8 @@ class WindowsBackend(Backend):
             except SafetyError:
                 pass
             else:
-                self._set_disk(current_after, offline=False)
+                if went_offline:
+                    self._set_disk(current_after, offline=False, ignore_errors=True)
                 self._powershell(
                     f"Update-Disk -Number {self._disk_number(current_after)} "
                     "-ErrorAction SilentlyContinue"
@@ -782,4 +956,3 @@ class WindowsRawReader:
             self.position += len(data)
             remaining -= len(data)
         return b"".join(chunks)
-

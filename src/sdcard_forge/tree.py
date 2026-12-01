@@ -63,6 +63,25 @@ class TreeManifest:
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
+    @property
+    def portable_digest(self) -> str:
+        """OS-independent content digest (ignores platform-synthesized POSIX modes and symlink st_size)."""
+        payload = json.dumps(
+            [
+                (
+                    entry.path,
+                    entry.kind,
+                    0 if entry.kind == "symlink" else entry.size,
+                    entry.sha256,
+                    entry.link_target,
+                )
+                for entry in self.entries
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
     def to_dict(self) -> dict:
         return {
             "digest": self.digest,

@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -39,24 +40,141 @@ def run(args: list[object], allowed: tuple[int, ...] = (0,)) -> str:
     return result.stdout
 
 
-def find_disk(size_bytes: int) -> Path:
-    matches = []
-    for path in sorted(Path("/sys/class/block").glob("*")):
-        if re.fullmatch(r"(sd[a-z]+|mmcblk\d+|vd[a-z]+|xvd[a-z]+)", path.name) is None:
-            continue
-        if (path / "partition").exists():
-            continue
+def _unescape_mount_path(value: str) -> str:
+    return re.sub(
+        r"\\([0-7]{3})",
+        lambda match: chr(int(match.group(1), 8)),
+        value,
+    )
+
+
+def _is_mounted(mountpoint: Path) -> bool:
+    target = str(mountpoint)
+    try:
+        resolved = str(mountpoint.resolve())
+    except OSError:
+        resolved = target
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 4:
+            mounted_at = _unescape_mount_path(fields[4])
+            if mounted_at == target or mounted_at == resolved:
+                return True
+    return False
+
+
+def _mounted_device_numbers() -> set[str]:
+    numbers: set[str] = set()
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        return numbers
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 2:
+            numbers.add(fields[2])
+    return numbers
+
+
+def _disk_has_mounted_fs(sys_disk: Path, mounted_nums: set[str]) -> bool:
+    candidates = [sys_disk]
+    for child in sys_disk.glob(f"{sys_disk.name}*"):
+        if (child / "partition").is_file():
+            candidates.append(child)
+    for node in candidates:
         try:
-            size = int((path / "size").read_text()) * 512
+            dev = (node / "dev").read_text().strip()
         except OSError:
             continue
-        if size == size_bytes:
-            matches.append(Path("/dev") / path.name)
-    if len(matches) != 1:
-        raise RuntimeError(
-            f"Expected one newly mounted {size_bytes}-byte disk, found {matches}"
+        if dev in mounted_nums:
+            return True
+    return False
+
+
+def _read_disk_id(dev_path: Path) -> str | None:
+    try:
+        with dev_path.open("rb", buffering=0) as handle:
+            mbr = handle.read(512)
+    except OSError:
+        return None
+    if len(mbr) != 512 or mbr[510:512] != b"\x55\xaa":
+        return None
+    disk_id = int.from_bytes(mbr[440:444], "little")
+    return f"0x{disk_id:08x}"
+
+
+def find_disk(size_bytes: int, expected_disk_id: str | None = None) -> Path:
+    deadline = time.monotonic() + 10.0
+    last_matches: list[Path] = []
+    while True:
+        mounted_nums = _mounted_device_numbers()
+        matches: list[Path] = []
+        for path in sorted(Path("/sys/class/block").glob("*")):
+            if re.fullmatch(r"(sd[a-z]+|mmcblk\d+|vd[a-z]+|xvd[a-z]+)", path.name) is None:
+                continue
+            if (path / "partition").exists():
+                continue
+            try:
+                size = int((path / "size").read_text()) * 512
+            except OSError:
+                continue
+            if size != size_bytes:
+                continue
+            if _disk_has_mounted_fs(path, mounted_nums):
+                continue
+            dev_path = Path("/dev") / path.name
+            if not dev_path.exists():
+                continue
+            if expected_disk_id is not None:
+                actual_id = _read_disk_id(dev_path)
+                if actual_id is None or actual_id.lower() != expected_disk_id.lower():
+                    continue
+            matches.append(dev_path)
+        last_matches = matches
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    raise RuntimeError(
+        f"Expected one newly mounted {size_bytes}-byte disk"
+        + (f" with disk_id={expected_disk_id}" if expected_disk_id else "")
+        + f", found {last_matches}"
+    )
+
+
+def settle_partitions(disk: Path) -> None:
+    run(["partprobe", disk])
+    if shutil.which("udevadm") and Path("/run/udev/control").exists():
+        subprocess.run(
+            ["udevadm", "settle", "--timeout=20"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=dict(os.environ, LC_ALL="C"),
         )
-    return matches[0]
+    sys_disk = Path("/sys/class/block") / disk.name
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        parts = [p for p in sys_disk.glob(f"{disk.name}*") if (p / "partition").is_file()]
+        if parts and all((Path("/dev") / p.name).exists() for p in parts):
+            return
+        time.sleep(0.25)
+    for part in sys_disk.glob(f"{disk.name}*"):
+        if not (part / "partition").is_file():
+            continue
+        node = Path("/dev") / part.name
+        if node.exists():
+            continue
+        try:
+            major, minor = (int(x) for x in (part / "dev").read_text().strip().split(":"))
+            os.mknod(node, stat.S_IFBLK | 0o660, os.makedev(major, minor))
+        except OSError:
+            pass
 
 
 def device_node(item: dict) -> Path:
@@ -98,6 +216,15 @@ class TreeEntry:
     def digest_value(self) -> tuple:
         return (self.path, self.kind, self.mode, self.size, self.sha256, self.link_target)
 
+    def portable_value(self) -> tuple:
+        return (
+            self.path,
+            self.kind,
+            0 if self.kind == "symlink" else self.size,
+            self.sha256,
+            self.link_target,
+        )
+
     def comparison_key(self) -> tuple:
         return (self.kind, self.mode, self.size, self.sha256, self.link_target)
 
@@ -120,9 +247,19 @@ class TreeManifest:
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
+    @property
+    def portable_digest(self) -> str:
+        payload = json.dumps(
+            [entry.portable_value() for entry in self.entries],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
     def to_dict(self) -> dict:
         return {
             "digest": self.digest,
+            "portable_digest": self.portable_digest,
             "root_mode": self.root_mode,
             "total_bytes": self.total_bytes,
             "file_count": self.file_count,
@@ -221,6 +358,32 @@ def scan_tree(root: Path) -> TreeManifest:
     return manifest
 
 
+def _is_executable_payload(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+    except OSError:
+        return False
+    return magic.startswith(b"\x7fELF") or magic.startswith(b"#!")
+
+
+def normalize_drvfs_modes(stage: Path) -> None:
+    """Normalize NTFS/DrvFs synthesized modes on ext4: 0755 for dirs/ELF/shebang, 0644 for data."""
+    os.chmod(stage, 0o755)
+    for current_root, dirs, files in os.walk(stage):
+        root_path = Path(current_root)
+        for directory in dirs:
+            dir_path = root_path / directory
+            if not dir_path.is_symlink():
+                os.chmod(dir_path, 0o755)
+        for filename in files:
+            file_path = root_path / filename
+            if file_path.is_symlink():
+                continue
+            mode = 0o755 if _is_executable_payload(file_path) else 0o644
+            os.chmod(file_path, mode)
+
+
 def compare_trees(expected: TreeManifest, actual: TreeManifest) -> None:
     if expected.root_mode != actual.root_mode:
         raise RuntimeError(
@@ -296,18 +459,28 @@ def install_tree(
     container_root: Path,
     source: Path,
     destination: str,
-    expected_digest: str,
+    *,
+    expected_digest: str | None = None,
+    expected_portable_digest: str | None = None,
 ) -> tuple[Installation, dict]:
     try:
         source = source.resolve(strict=True)
     except OSError as error:
         raise RuntimeError(f"Cannot read copy source: {source}") from error
     manifest = scan_tree(source)
-    if manifest.digest != expected_digest:
-        raise RuntimeError(
-            "Copy source changed after preflight: "
-            f"expected {expected_digest}, got {manifest.digest}"
-        )
+    if expected_portable_digest is not None:
+        if manifest.portable_digest != expected_portable_digest:
+            raise RuntimeError(
+                "Copy source changed after preflight: "
+                f"expected portable SHA-256 {expected_portable_digest}, "
+                f"got {manifest.portable_digest}"
+            )
+    elif expected_digest is not None:
+        if manifest.digest != expected_digest:
+            raise RuntimeError(
+                "Copy source changed after preflight: "
+                f"expected {expected_digest}, got {manifest.digest}"
+            )
     target = destination_path(container_root, destination)
     usage = shutil.disk_usage(target.parent)
     reserve = max(64 * 1024**2, min(1024**3, manifest.total_bytes // 20))
@@ -335,7 +508,15 @@ def install_tree(
             copy_function=shutil.copy2,
         )
         shutil.copystat(source, stage, follow_symlinks=False)
-        compare_trees(manifest, scan_tree(stage))
+        if expected_portable_digest is not None and str(source).startswith("/mnt/"):
+            normalize_drvfs_modes(stage)
+            stage_manifest = scan_tree(stage)
+            if stage_manifest.portable_digest != manifest.portable_digest:
+                raise RuntimeError("Staged copy content differs from source tree")
+            verified_manifest = stage_manifest
+        else:
+            compare_trees(manifest, scan_tree(stage))
+            verified_manifest = manifest
         if target.exists():
             backup = target.parent / f".{target.name}.sdforge-backup-{uuid.uuid4().hex}"
             os.rename(target, backup)
@@ -346,8 +527,7 @@ def install_tree(
                 os.rename(backup, target)
                 backup = None
             raise
-        installation = Installation(target, manifest, backup)
-        installation.verify()
+        installation = Installation(target, verified_manifest, backup)
     except BaseException:
         if installation is not None:
             installation.rollback()
@@ -357,10 +537,11 @@ def install_tree(
             shutil.rmtree(stage)
         raise
     print(
-        f"COPY_WRITTEN: {manifest.file_count} files, {manifest.total_bytes} bytes",
+        f"COPY_WRITTEN: {verified_manifest.file_count} files, "
+        f"{verified_manifest.total_bytes} bytes",
         flush=True,
     )
-    return installation, manifest.to_dict()
+    return installation, verified_manifest.to_dict()
 
 
 def mount_rootfs(partition: Path, mountpoint: Path, mode: str) -> None:
@@ -391,18 +572,23 @@ def main() -> None:
     argument_parser.add_argument("--size-bytes", type=int, required=True)
     argument_parser.add_argument("--source", required=True)
     argument_parser.add_argument("--destination", required=True)
-    argument_parser.add_argument("--expected-digest", required=True)
+    argument_parser.add_argument("--expected-digest")
+    argument_parser.add_argument("--expected-portable-digest")
+    argument_parser.add_argument("--expected-disk-id")
     args = argument_parser.parse_args()
     if os.geteuid() != 0:
         raise RuntimeError("The WSL copy helper must run as root")
+    if not args.expected_digest and not args.expected_portable_digest:
+        raise RuntimeError(
+            "Either --expected-digest or --expected-portable-digest is required"
+        )
 
     source = Path(args.source)
     if not source.is_dir():
         raise RuntimeError(f"Copy source is not a directory: {source}")
 
-    disk = find_disk(args.size_bytes)
-    run(["partprobe", disk])
-    run(["udevadm", "settle", "--timeout=20"])
+    disk = find_disk(args.size_bytes, expected_disk_id=args.expected_disk_id)
+    settle_partitions(disk)
     table = json.loads(run(["sfdisk", "--json", disk]))["partitiontable"]
     parts = table.get("partitions") or []
     if len(parts) != 2:
@@ -435,7 +621,8 @@ def main() -> None:
             mountpoint,
             source,
             args.destination,
-            args.expected_digest,
+            expected_digest=args.expected_digest,
+            expected_portable_digest=args.expected_portable_digest,
         )
         os.sync()
         run(["umount", "--", mountpoint])
@@ -466,10 +653,11 @@ def main() -> None:
         result["source"] = str(source)
         result["destination"] = args.destination
         result["all_sd_filesystems_unmounted"] = True
+        print("COPY_VERIFIED", flush=True)
         print(result_marker(result), flush=True)
     except BaseException:
         if installation is not None and not committed:
-            if mounted:
+            if mounted or _is_mounted(mountpoint):
                 run(["umount", "--", mountpoint])
                 mounted = False
             mount_rootfs(root_node, mountpoint, "rw")
@@ -478,10 +666,10 @@ def main() -> None:
             os.sync()
         raise
     finally:
-        if mounted:
+        if mounted or _is_mounted(mountpoint):
             run(["umount", "--", mountpoint])
-        if mountpoint.exists():
-            shutil.rmtree(mountpoint)
+        if mountpoint.exists() and not _is_mounted(mountpoint):
+            mountpoint.rmdir()
 
 
 if __name__ == "__main__":

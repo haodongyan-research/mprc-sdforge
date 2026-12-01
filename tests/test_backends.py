@@ -231,9 +231,13 @@ def test_windows_disk_number():
 
 
 def test_windows_install_tree_uses_wsl_mount_and_helper(monkeypatch, tmp_path):
+    from sdcard_forge.tree import scan_tree
+
     calls = []
     source = tmp_path / "bishe"
     source.mkdir()
+    (source / "readckpt.riscv").write_bytes(b"\x7fELFpayload")
+    manifest = scan_tree(source)
     target = Device(
         id="windows-card",
         path=r"\\.\PhysicalDrive7",
@@ -256,7 +260,8 @@ def test_windows_install_tree_uses_wsl_mount_and_helper(monkeypatch, tmp_path):
         lambda: {"ready": True, "detail": "ready"},
     )
     monkeypatch.setattr(backend, "refresh_device", lambda identity: target)
-    monkeypatch.setattr(backend, "_set_disk", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "inspect_layout", lambda dev: ImageLayout("0xc3f84a26", ()))
+    monkeypatch.setattr(backend, "_set_disk", lambda *args, **kwargs: True)
     monkeypatch.setattr(
         backend,
         "_powershell",
@@ -270,24 +275,28 @@ def test_windows_install_tree_uses_wsl_mount_and_helper(monkeypatch, tmp_path):
 
     def fake_run(args, **kwargs):
         calls.append(args)
-        if "--exec" in args and "python3" in args:
-            return FakeCompleted(
-                stdout=(
-                    "COPY_VERIFIED\n"
-                    'WSL_COPY_RESULT: {"destination":"/root/bishe",'
-                    '"file_count":1,"digest":"abc"}\n'
-                )
-            )
         return FakeCompleted()
 
+    def fake_streaming(args, log):
+        calls.append(args)
+        lines = [
+            "COPY_VERIFIED",
+            'WSL_COPY_RESULT: {"destination":"/root/bishe",'
+            '"file_count":1,"digest":"abc"}',
+        ]
+        for line in lines:
+            log(line)
+        return 0, lines
+
     monkeypatch.setattr(windows.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend, "_run_wsl_streaming", fake_streaming)
     log_lines = []
     report = backend.install_tree(
         target,
         source,
         "/root/bishe",
         log_lines.append,
-        "abc",
+        manifest.digest,
     )
 
     helper = next(
@@ -306,7 +315,10 @@ def test_windows_install_tree_uses_wsl_mount_and_helper(monkeypatch, tmp_path):
     assert helper[6:8] == ["--size-bytes", str(target.size)]
     assert "--source" in helper and "/mnt/c/bishe" in helper
     assert [helper[helper.index("--destination") + 1]] == ["/root/bishe"]
-    assert [helper[helper.index("--expected-digest") + 1]] == ["abc"]
+    assert [helper[helper.index("--expected-portable-digest") + 1]] == [
+        manifest.portable_digest
+    ]
+    assert [helper[helper.index("--expected-disk-id") + 1]] == ["0xc3f84a26"]
     assert any(call[:2] == ["wsl.exe", "--mount"] for call in calls)
     assert [call for call in calls if call[:2] == ["wsl.exe", "--unmount"]]
     assert report["destination"] == "/root/bishe"
@@ -314,17 +326,87 @@ def test_windows_install_tree_uses_wsl_mount_and_helper(monkeypatch, tmp_path):
     assert "COPY_VERIFIED" in "\n".join(log_lines)
 
 
+def test_windows_inspect_layout_parses_both_mbr_partitions(monkeypatch, reference_image):
+    with reference_image.open("rb") as handle:
+        mbr = handle.read(512)
+    target = Device(
+        id="windows-card",
+        path=r"\\.\PhysicalDrive7",
+        size=16 * 1024**3,
+        platform="windows",
+        bus="usb",
+        system_disk=False,
+    )
+    backend = object.__new__(windows.WindowsBackend)
+    monkeypatch.setattr(backend, "_read_raw_at", lambda path, offset, size: mbr)
+
+    layout = backend.inspect_layout(target)
+    assert layout.disk_id == "0xc3f84a26"
+    assert len(layout.partitions) == 2
+    boot, rootfs = layout.partitions
+    assert boot.number == 1
+    assert boot.start_sector == 2048
+    assert boot.sectors == 131072
+    assert boot.type_id == 0x0E
+    assert boot.bootable is True
+    assert rootfs.number == 2
+    assert rootfs.start_sector == 133120
+    assert rootfs.sectors == 2938880
+    assert rootfs.type_id == 0x83
+    assert rootfs.bootable is False
+
+
+def test_windows_raw_size_handle_uses_ioctl_disk_get_length_info():
+    import ctypes
+
+    captured = {}
+
+    class FakeKernel:
+        @staticmethod
+        def DeviceIoControl(
+            handle, code, in_buf, in_size, out_buf, out_size, returned, overlapped
+        ):
+            captured["code"] = code
+            ctypes.memmove(out_buf, ctypes.byref(ctypes.c_longlong(31266439168)), 8)
+            return True
+
+        @staticmethod
+        def GetFileSizeEx(handle, result):
+            raise AssertionError("GetFileSizeEx should not be called when IOCTL succeeds")
+
+    backend = object.__new__(windows.WindowsBackend)
+    backend.kernel32 = FakeKernel()
+    assert backend._raw_size_handle(123) == 31266439168
+    assert captured["code"] == windows.IOCTL_DISK_GET_LENGTH_INFO
+
+
+def test_windows_aligned_buffer_is_4096_byte_aligned():
+    import ctypes
+
+    backing, buf, view = windows._aligned_buffer(4096)
+    try:
+        assert ctypes.addressof(buf) % 4096 == 0
+        view[:4] = b"TEST"
+        assert bytes(buf[:4]) == b"TEST"
+    finally:
+        view.release()
+        del buf
+        del backing
+
+
 def test_windows_wsl_copy_helper_matches_package_tree_digest(tmp_path):
     import importlib.util
+    import stat
     import sys
     import sdcard_forge
     from sdcard_forge.tree import scan_tree
 
     source = tmp_path / "bishe"
     source.mkdir()
-    (source / "readckpt.riscv").write_bytes(b"binary")
+    (source / "readckpt.riscv").write_bytes(b"\x7fELFbinary")
+    (source / "run.sh").write_text("#!/bin/sh\necho ok\n")
     (source / "extract_rate").mkdir()
-    (source / "extract_rate" / "input").write_bytes(b"input")
+    (source / "extract_rate" / "input.info").write_bytes(b"input")
     helper_path = (
         Path(sdcard_forge.__file__).parent
         / "scripts"
@@ -336,7 +418,21 @@ def test_windows_wsl_copy_helper_matches_package_tree_digest(tmp_path):
     sys.modules[spec.name] = helper
     spec.loader.exec_module(helper)
 
-    assert helper.scan_tree(source).digest == scan_tree(source).digest
+    pkg_manifest = scan_tree(source)
+    wsl_manifest = helper.scan_tree(source)
+    assert wsl_manifest.digest == pkg_manifest.digest
+    assert wsl_manifest.portable_digest == pkg_manifest.portable_digest
+
+    # Verify normalize_drvfs_modes restores +x on ELF & shebang scripts and 0644 on data files
+    (source / "readckpt.riscv").chmod(0o644)
+    (source / "run.sh").chmod(0o644)
+    (source / "extract_rate" / "input.info").chmod(0o777)
+    helper.normalize_drvfs_modes(source)
+    assert stat.S_IMODE((source / "readckpt.riscv").stat().st_mode) == 0o755
+    assert stat.S_IMODE((source / "run.sh").stat().st_mode) == 0o755
+    assert stat.S_IMODE((source / "extract_rate" / "input.info").stat().st_mode) == 0o644
+    # portable_digest remains identical despite mode normalization
+    assert helper.scan_tree(source).portable_digest == pkg_manifest.portable_digest
 
 
 def test_linux_install_tree_mounts_checks_and_unmounts(monkeypatch, tmp_path):

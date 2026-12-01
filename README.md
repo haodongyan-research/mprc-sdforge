@@ -108,7 +108,7 @@ ext4 扩容需要 WSL 2 和一个 Linux 发行版：
 ```powershell
 wsl --install
 wsl -u root -- apt update
-wsl -u root -- apt install -y python3 util-linux e2fsprogs systemd
+wsl -u root -- apt install -y python3 util-linux parted fdisk e2fsprogs
 ```
 
 然后打开**管理员权限的 Terminal 或 PowerShell**，执行：

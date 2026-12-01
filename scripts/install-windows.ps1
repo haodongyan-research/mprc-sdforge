@@ -45,7 +45,7 @@ if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
 } else {
     Write-Host 'Run this after installing dependencies:'
     Write-Host 'wsl -u root -- apt update'
-    Write-Host 'wsl -u root -- apt install -y python3 util-linux e2fsprogs systemd'
+    Write-Host 'wsl -u root -- apt install -y python3 util-linux parted fdisk e2fsprogs'
 }
 
 Write-Host 'Installed. Open PowerShell as Administrator and run: sdforge list'

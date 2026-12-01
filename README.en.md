@@ -106,7 +106,7 @@ For ext4 expansion, install WSL 2 and a distribution:
 ```powershell
 wsl --install
 wsl -u root -- apt update
-wsl -u root -- apt install -y python3 util-linux e2fsprogs systemd
+wsl -u root -- apt install -y python3 util-linux parted fdisk e2fsprogs
 ```
 
 Then open **Terminal/PowerShell as Administrator** and run:
