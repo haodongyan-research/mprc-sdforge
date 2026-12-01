@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 from typing import Callable
 
@@ -34,6 +35,25 @@ IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
 FSCTL_LOCK_VOLUME = 0x00090018
 FSCTL_UNLOCK_VOLUME = 0x0009001C
 FSCTL_DISMOUNT_VOLUME = 0x00090020
+
+
+def _clean_disk_text(value: object) -> str:
+    """Strip non-printable ASCII control characters (e.g. '\\x01' on some SD readers) and outer spaces."""
+    text = str(value or "")
+    return "".join(ch for ch in text if ch >= " " and ch != "\x7f").strip()
+
+
+def _read_exact(stream, size: int) -> bytes:
+    """Read exactly `size` bytes from a binary stream, or return fewer only at EOF."""
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        data = stream.read(remaining)
+        if not data:
+            break
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
 
 
 def _aligned_buffer(size: int, alignment: int = 4096):
@@ -212,8 +232,8 @@ class WindowsBackend(Backend):
             raise PlatformError("Get-Disk returned an unexpected data shape")
         devices = []
         for item in payload:
-            serial = item.get("SerialNumber") or ""
-            model = item.get("FriendlyName") or ""
+            serial = _clean_disk_text(item.get("SerialNumber"))
+            model = _clean_disk_text(item.get("FriendlyName"))
             identity = f"windows:{serial}|{item['Size']}|{model}"
             bus = (item.get("BusType") or "").lower() or None
             devices.append(
@@ -595,12 +615,15 @@ class WindowsBackend(Backend):
             else:
                 if went_offline:
                     self._set_disk(current_after, offline=False, ignore_errors=True)
-                self._powershell(
-                    f"Update-Disk -Number {self._disk_number(current_after)} "
-                    "-ErrorAction SilentlyContinue"
-                )
+
+    @staticmethod
+    def _wsl_env() -> dict[str, str]:
+        env = dict(os.environ)
+        env["WSL_UTF8"] = "1"
+        return env
 
     def preflight_expand(self) -> dict:
+        wsl_env = self._wsl_env()
         try:
             version = subprocess.run(
                 ["wsl.exe", "--version"],
@@ -609,6 +632,7 @@ class WindowsBackend(Backend):
                 stderr=subprocess.STDOUT,
                 encoding="utf-8",
                 errors="replace",
+                env=wsl_env,
             )
         except FileNotFoundError:
             return {"ready": False, "detail": "WSL is not installed"}
@@ -617,6 +641,29 @@ class WindowsBackend(Backend):
                 "ready": False,
                 "detail": "WSL2 is required for ext4 expansion: " + version.stdout.strip(),
             }
+        # POSIX sh (e.g. dash on Ubuntu) only checks the first operand of
+        # `command -v a b ...`, so loop explicitly over every required tool.
+        required = (
+            "python3",
+            "losetup",
+            "sfdisk",
+            "partprobe",
+            "blkid",
+            "dumpe2fs",
+            "e2fsck",
+            "resize2fs",
+            "mount",
+            "umount",
+        )
+        check_script = (
+            'missing=""; '
+            f'for cmd in {" ".join(required)}; do '
+            'command -v "$cmd" >/dev/null 2>&1 || missing="$missing $cmd"; '
+            "done; "
+            'if [ -n "$missing" ]; then '
+            'printf "MISSING:%s\\n" "$missing"; exit 1; '
+            "fi"
+        )
         check = subprocess.run(
             [
                 "wsl.exe",
@@ -625,21 +672,40 @@ class WindowsBackend(Backend):
                 "--exec",
                 "sh",
                 "-lc",
-                "command -v python3 sfdisk partprobe blkid dumpe2fs "
-                "e2fsck resize2fs mount umount",
+                check_script,
             ],
             text=True,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
+            env=wsl_env,
         )
         if check.returncode:
+            missing_line = next(
+                (
+                    line.removeprefix("MISSING:").strip()
+                    for line in check.stdout.splitlines()
+                    if line.startswith("MISSING:")
+                ),
+                None,
+            )
+            if missing_line:
+                return {
+                    "ready": False,
+                    "detail": (
+                        f"WSL is present but missing Linux tools ({missing_line}). "
+                        "Run: wsl -u root -- apt update && wsl -u root -- apt install -y "
+                        "python3 util-linux parted fdisk e2fsprogs"
+                    ),
+                }
+            detail_msg = (check.stderr or check.stdout).strip()
             return {
                 "ready": False,
                 "detail": (
-                    "WSL is present but its Linux tools are incomplete. "
-                    "Run: wsl -u root -- apt update && wsl -u root -- apt install -y "
+                    "WSL is present but its Linux environment is not ready"
+                    + (f": {detail_msg}" if detail_msg else ".")
+                    + " Run: wsl -u root -- apt update && wsl -u root -- apt install -y "
                     "python3 util-linux parted fdisk e2fsprogs"
                 ),
             }
@@ -659,6 +725,7 @@ class WindowsBackend(Backend):
             stderr=subprocess.STDOUT,
             encoding="utf-8",
             errors="replace",
+            env=self._wsl_env(),
         ) as proc:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -686,6 +753,7 @@ class WindowsBackend(Backend):
         except Exception:
             expected_disk_id = None
         went_offline = False
+        wsl_env = self._wsl_env()
         try:
             went_offline = self._set_disk(current, offline=True, ignore_errors=True)
             subprocess.run(
@@ -693,6 +761,9 @@ class WindowsBackend(Backend):
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                env=wsl_env,
                 check=False,
             )
             mounted = subprocess.run(
@@ -702,6 +773,7 @@ class WindowsBackend(Backend):
                 stderr=subprocess.STDOUT,
                 encoding="utf-8",
                 errors="replace",
+                env=wsl_env,
             )
             if mounted.returncode:
                 raise PlatformError(
@@ -747,6 +819,9 @@ class WindowsBackend(Backend):
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                env=wsl_env,
                 check=False,
             )
             try:
@@ -766,18 +841,20 @@ class WindowsBackend(Backend):
             ["wsl.exe", "-u", "root", "--exec", "wslpath", "-a", str(path)],
             text=True,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
+            env=self._wsl_env(),
         )
         if converted.returncode:
+            detail = (converted.stderr or converted.stdout).rstrip()
             raise PlatformError(
-                "Could not translate a path for WSL:\n" + converted.stdout.rstrip()
+                "Could not translate a path for WSL:\n" + detail
             )
-        translated = converted.stdout.strip().splitlines()
+        translated = [line for line in converted.stdout.splitlines() if line.strip()]
         if not translated:
             raise PlatformError("WSL returned an empty translated path")
-        return translated[-1]
+        return translated[-1].strip()
 
     def install_tree(
         self,
@@ -810,6 +887,7 @@ class WindowsBackend(Backend):
         except Exception:
             expected_disk_id = None
         went_offline = False
+        wsl_env = self._wsl_env()
         try:
             went_offline = self._set_disk(current, offline=True, ignore_errors=True)
             subprocess.run(
@@ -817,6 +895,9 @@ class WindowsBackend(Backend):
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                env=wsl_env,
                 check=False,
             )
             mounted = subprocess.run(
@@ -826,6 +907,7 @@ class WindowsBackend(Backend):
                 stderr=subprocess.STDOUT,
                 encoding="utf-8",
                 errors="replace",
+                env=wsl_env,
             )
             if mounted.returncode:
                 raise PlatformError(
@@ -871,6 +953,9 @@ class WindowsBackend(Backend):
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                env=wsl_env,
                 check=False,
             )
             try:
@@ -883,6 +968,325 @@ class WindowsBackend(Backend):
                 self._powershell(
                     f"Update-Disk -Number {self._disk_number(current_after)} "
                     "-ErrorAction SilentlyContinue"
+                )
+
+    def should_use_offline_stage(self, device: Device) -> bool:
+        """Probe whether `wsl --mount --bare` supports this card; if rejected, use WSL2 loop staging."""
+        self.require_admin()
+        current = self.refresh_device(device.id)
+        physical = rf"\\.\PHYSICALDRIVE{self._disk_number(current)}"
+        wsl_env = self._wsl_env()
+        subprocess.run(
+            ["wsl.exe", "--unmount", physical],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            env=wsl_env,
+            check=False,
+        )
+        probe = subprocess.run(
+            ["wsl.exe", "--mount", physical, "--bare"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            env=wsl_env,
+        )
+        if probe.returncode == 0:
+            subprocess.run(
+                ["wsl.exe", "--unmount", physical],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                env=wsl_env,
+                check=False,
+            )
+            return False
+        return True
+
+    def _write_and_verify_staged_extents(
+        self,
+        device: Device,
+        linux_script: str,
+        manifest_path: str,
+        total_write_bytes: int,
+        log: Callable[[str], None],
+    ) -> list[tuple[int, int, str]]:
+        current = self.refresh_device(device.id)
+        volume_handles = self._lock_and_dismount_volumes(current)
+        went_offline = self._set_disk(current, offline=True, ignore_errors=True)
+        handle = None
+        written_extents: list[tuple[int, int, str]] = []
+        wsl_env = self._wsl_env()
+        try:
+            handle = self._open(current.path)
+            if self._raw_size_handle(handle) != current.size:
+                raise SafetyError("Windows raw disk size differs from the inspected target")
+            backing, aligned_buf, aligned_view = _aligned_buffer(CHUNK)
+            try:
+                log("WRITE_STARTED")
+                progress = Progress("WRITE", total_write_bytes, log)
+                stream_proc = subprocess.Popen(
+                    [
+                        "wsl.exe",
+                        "-u",
+                        "root",
+                        "--exec",
+                        "python3",
+                        linux_script,
+                        "stream",
+                        "--manifest",
+                        manifest_path,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=wsl_env,
+                )
+                try:
+                    assert stream_proc.stdout is not None
+                    assert stream_proc.stderr is not None
+                    while True:
+                        header = _read_exact(stream_proc.stdout, 48)
+                        if len(header) != 48:
+                            raise PlatformError("WSL extent stream ended unexpectedly")
+                        offset, length, sha_bytes = struct.unpack("<QQ32s", header)
+                        if length == 0:
+                            break
+                        if offset % SECTOR or length % SECTOR or offset + length > current.size:
+                            raise SafetyError(
+                                f"Unaligned or out-of-bounds staged extent: offset={offset}, length={length}"
+                            )
+                        expected_sha = sha_bytes.hex()
+                        self._seek(handle, offset)
+                        digest = hashlib.sha256()
+                        rem = length
+                        while rem > 0:
+                            amount = min(CHUNK, rem)
+                            data = _read_exact(stream_proc.stdout, amount)
+                            if len(data) != amount:
+                                raise PlatformError("Truncated WSL extent payload")
+                            aligned_view[:amount] = data
+                            self._write_buffer(handle, aligned_buf, amount)
+                            digest.update(data)
+                            progress.add(amount)
+                            rem -= amount
+                        if digest.hexdigest() != expected_sha:
+                            raise VerificationError(
+                                f"Staged extent stream corrupted at offset {offset}"
+                            )
+                        written_extents.append((offset, length, expected_sha))
+                    stderr_bytes = stream_proc.stderr.read()
+                    rc = stream_proc.wait()
+                    if rc != 0:
+                        detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+                        raise PlatformError(f"WSL extent stream failed ({rc}): {detail}")
+                finally:
+                    if stream_proc.poll() is None:
+                        stream_proc.kill()
+                        stream_proc.wait()
+
+                if not written_extents:
+                    raise VerificationError("No extents were written from WSL staged image")
+                if not self.kernel32.FlushFileBuffers(handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                log("WRITE_FLUSHED")
+                log("VERIFY_STARTED")
+                verify_total = sum(length for _offset, length, _sha in written_extents)
+                verify_progress = Progress("VERIFY", verify_total, log)
+                for offset, length, expected_sha in written_extents:
+                    self._seek(handle, offset)
+                    digest = hashlib.sha256()
+                    rem = length
+                    while rem > 0:
+                        amount = min(CHUNK, rem)
+                        data = self._read_buffer(handle, aligned_buf, amount)
+                        digest.update(data)
+                        verify_progress.add(len(data))
+                        rem -= len(data)
+                    actual_sha = digest.hexdigest()
+                    if actual_sha != expected_sha:
+                        raise VerificationError(
+                            f"Readback mismatch at offset {offset} ({length} bytes): "
+                            f"expected {expected_sha}, got {actual_sha}"
+                        )
+                log(
+                    f"ALL_EXTENTS_READBACK_VERIFIED: {len(written_extents)} extents, "
+                    f"{verify_total} bytes"
+                )
+            finally:
+                aligned_view.release()
+                del aligned_buf
+                del backing
+        finally:
+            if handle not in (None, INVALID_HANDLE_VALUE):
+                self.kernel32.CloseHandle(handle)
+            self._release_volume_handles(volume_handles)
+            try:
+                current_after = self.refresh_device(device.id)
+            except SafetyError:
+                pass
+            else:
+                if went_offline:
+                    self._set_disk(current_after, offline=False, ignore_errors=True)
+                self._powershell(
+                    f"Update-Disk -Number {self._disk_number(current_after)} "
+                    "-ErrorAction SilentlyContinue"
+                )
+        return written_extents
+
+    def flash_and_expand_offline(
+        self,
+        device: Device,
+        image: Path,
+        image_sha256: str,
+        journal,
+        *,
+        copy_source: Path | None = None,
+        copy_destination: str = "/root/bishe",
+        copy_digest: str | None = None,
+    ) -> dict:
+        """Expand (and optionally copy) inside a WSL2 loop image, then flash & verify extents raw."""
+        self.require_admin()
+        preflight = self.preflight_expand()
+        if not preflight["ready"]:
+            raise PlatformError(preflight["detail"])
+        current = self.refresh_device(device.id)
+        script = Path(__file__).resolve().parent / "scripts" / "windows_wsl_stage_card.py"
+        linux_script = self._translate_wsl_path(script)
+        linux_image = self._translate_wsl_path(image.resolve())
+
+        portable_digest: str | None = None
+        linux_copy_source: str | None = None
+        if copy_source is not None:
+            if not copy_source.is_dir():
+                raise SafetyError(f"Copy source is not a directory: {copy_source}")
+            win_manifest = scan_tree(copy_source, journal.log)
+            if copy_digest and win_manifest.digest != copy_digest:
+                raise VerificationError(
+                    "Copy source changed after preflight: "
+                    f"expected tree SHA-256 {copy_digest}, got {win_manifest.digest}"
+                )
+            portable_digest = win_manifest.portable_digest
+            linux_copy_source = self._translate_wsl_path(copy_source.resolve())
+
+        journal.log(
+            "WSL_RAW_MOUNT_UNAVAILABLE: using WSL2 loop-image offline expand/copy + Windows extent flash"
+        )
+        journal.stage("expand")
+        prepare_cmd = [
+            "wsl.exe",
+            "-u",
+            "root",
+            "--exec",
+            "python3",
+            linux_script,
+            "prepare",
+            "--image",
+            linux_image,
+            "--image-sha256",
+            image_sha256,
+            "--size-bytes",
+            str(current.size),
+        ]
+        if linux_copy_source and portable_digest:
+            prepare_cmd.extend(
+                [
+                    "--copy-source",
+                    linux_copy_source,
+                    "--copy-destination",
+                    copy_destination,
+                    "--expected-portable-digest",
+                    portable_digest,
+                ]
+            )
+
+        stage_dir: str | None = None
+        try:
+            returncode, lines = self._run_wsl_streaming(prepare_cmd, journal.log)
+            for line in lines:
+                if line.startswith("WSL_STAGE_DIR: "):
+                    stage_dir = line.removeprefix("WSL_STAGE_DIR: ").strip()
+            if returncode != 0:
+                raise PlatformError("WSL2 loop-image preparation failed")
+            markers = [
+                line.removeprefix("WSL_STAGE_RESULT: ")
+                for line in lines
+                if line.startswith("WSL_STAGE_RESULT: ")
+            ]
+            if not markers:
+                raise VerificationError("WSL returned no staged image result")
+            staged = json.loads(markers[-1])
+            stage_dir = staged["stage_dir"]
+            if staged.get("unallocated_tail_bytes") != 0:
+                raise VerificationError("Card has unallocated tail space")
+
+            journal.stage("flash")
+            journal.log(f"Selected target: {current.path} ({current.id})")
+            journal.log(f"Image SHA-256: {image_sha256}")
+            written_extents = self._write_and_verify_staged_extents(
+                current,
+                linux_script,
+                staged["manifest_path"],
+                int(staged["total_write_bytes"]),
+                journal.log,
+            )
+            journal.stage("readback_verified")
+            journal.log("ALL_IMAGE_BYTES_READBACK_VERIFIED")
+            report = {
+                "device": current.path,
+                "device_id": current.id,
+                "card_bytes": staged["card_bytes"],
+                "boot_partition_bytes": staged["boot_partition_bytes"],
+                "rootfs_partition_bytes": staged["rootfs_partition_bytes"],
+                "rootfs_ext4_bytes": staged["rootfs_ext4_bytes"],
+                "filesystem_uuid": staged["filesystem_uuid"],
+                "filesystem_state": staged["filesystem_state"],
+                "disk_id": staged["disk_id"],
+                "unallocated_tail_bytes": staged["unallocated_tail_bytes"],
+                "image": str(image.resolve()),
+                "image_sha256": image_sha256,
+                "all_sd_filesystems_unmounted": True,
+                "write_mode": "wsl_loop_extents",
+                "written_extents": len(written_extents),
+                "written_bytes": sum(length for _o, length, _s in written_extents),
+            }
+            if staged.get("copy") is not None:
+                copy_report = dict(staged["copy"])
+                copy_report["device_id"] = current.id
+                report["copy"] = copy_report
+                journal.write({"result": report, "copy_result": copy_report})
+                journal.stage("copy_verified")
+                journal.log("COPY_VERIFIED")
+            else:
+                journal.write({"result": report})
+            journal.complete()
+            return report
+        finally:
+            if stage_dir:
+                subprocess.run(
+                    [
+                        "wsl.exe",
+                        "-u",
+                        "root",
+                        "--exec",
+                        "python3",
+                        linux_script,
+                        "cleanup",
+                        "--stage-dir",
+                        stage_dir,
+                    ],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=self._wsl_env(),
+                    check=False,
                 )
 
 

@@ -181,6 +181,7 @@ Host mprc-lab
 
 
 def test_fetch_assets_interactive_picker_from_vscode_ssh_config(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     cfg = tmp_path / ".ssh/config"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(
@@ -209,6 +210,7 @@ Host mprc-lab
 
 
 def test_fetch_assets_falls_back_to_scp_when_rsync_missing(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(fetch, "resolve_user_home", lambda env=None: tmp_path)
     monkeypatch.setattr(
         fetch.shutil,
@@ -230,6 +232,7 @@ def test_fetch_assets_falls_back_to_scp_when_rsync_missing(monkeypatch, tmp_path
 
 
 def test_fetch_assets_non_interactive_without_config_errors(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(fetch, "resolve_user_home", lambda env=None: tmp_path)
     monkeypatch.setattr(fetch.sys.stdin, "isatty", lambda: False)
     with pytest.raises(SdForgeError, match="No lab server specified"):

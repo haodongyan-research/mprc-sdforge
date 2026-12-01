@@ -16,7 +16,7 @@ Before flashing a card, make sure you have the following:
 
 1. **A host computer (choose one)**
    - **Ubuntu / Linux machine (recommended, verified end-to-end on real hardware)**: requires `sudo` privileges, Python 3.10+, `rsync` / OpenSSH, and `util-linux / parted / fdisk / e2fsprogs`.
-   - **Windows 10/11 machine with WSL 2 (experimental)**: requires 64-bit Windows, an Administrator PowerShell, Python 3.10+, built-in OpenSSH (`scp`), and **WSL 2** with a Linux distro installed (needed for ext4 expansion and copying files into rootfs). *Note: the Windows path still requires physical-hardware validation; prefer Ubuntu/Linux when available.*
+   - **Windows 10/11 machine with WSL 2 (verified end-to-end on real hardware)**: requires 64-bit Windows, an Administrator PowerShell, Python 3.10+, built-in OpenSSH (`scp`), and **WSL 2** with a Linux distro installed (used for ext4 expansion and rootfs file copying; if the card reader rejects `wsl --mount`, `sdforge` automatically falls back to WSL 2 `losetup` offline staging followed by Windows native raw extent flashing and readback verification).
    - *macOS is not supported.*
 2. **SSH access to the lab server (`mprc23`)**
    - The 3.66 GB system image and SPEC2017 checkpoints are hosted on the lab server `mprc23` rather than inside GitHub.
@@ -62,7 +62,7 @@ file and must not be stored on the target disk.
 | Platform | Flash and readback | ext4 expansion | Validation status |
 | --- | --- | --- | --- |
 | Ubuntu/Linux | Native block I/O | `sfdisk` + `e2fsprogs` | Exercised locally |
-| Windows 10/11 | Native raw disk I/O | WSL 2 raw-disk bridge | Implemented; real Windows validation still required |
+| Windows 10/11 | Native raw disk I/O | WSL 2 raw-disk bridge / `losetup` loop-image fallback | Verified end-to-end on Windows 11 with a real SD card |
 
 Linux and Windows can both add a directory-copy stage after expansion. Windows
 performs that stage through WSL 2 with the same Linux tools used for expansion.

@@ -13,6 +13,16 @@ from sdcard_forge.tree import (
 )
 
 
+def _try_symlink(target: str | Path, link_path: Path) -> bool:
+    try:
+        os.symlink(target, link_path)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            return False
+        raise
+    return True
+
+
 def make_source(root: Path) -> Path:
     source = root / "bishe"
     source.mkdir()
@@ -22,7 +32,7 @@ def make_source(root: Path) -> Path:
     nested = source / "extract_rate"
     nested.mkdir(mode=0o750)
     (nested / "input.dat").write_bytes(b"data")
-    os.symlink("readckpt.riscv", source / "current")
+    _try_symlink("readckpt.riscv", source / "current")
     return source
 
 
@@ -45,7 +55,8 @@ def test_install_copies_directory_contents_and_preserves_metadata(tmp_path):
     assert not (destination / "bishe").exists()
     if os.name != "nt":
         assert stat.S_IMODE((destination / "run.sh").stat().st_mode) == 0o751
-    assert os.readlink(destination / "current") == "readckpt.riscv"
+    if (source / "current").is_symlink():
+        assert os.readlink(destination / "current") == "readckpt.riscv"
     assert installation.report() == {
         **manifest.to_dict(),
         "destination": "/root/bishe",
@@ -166,7 +177,8 @@ def test_destination_cannot_traverse_symlink(tmp_path):
     outside = tmp_path / "outside"
     rootfs.mkdir()
     outside.mkdir()
-    os.symlink(outside, rootfs / "root")
+    if not _try_symlink(outside, rootfs / "root"):
+        pytest.skip("Creating symlinks on Windows requires Developer Mode or Administrator")
     with pytest.raises(SafetyError, match="symbolic links"):
         validate_destination(rootfs, "/root/bishe")
 

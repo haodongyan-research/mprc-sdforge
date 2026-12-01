@@ -230,6 +230,186 @@ def test_windows_disk_number():
     assert windows.WindowsBackend._disk_number(target) == 7
 
 
+def test_windows_preflight_expand_checks_all_tools_and_sets_wsl_utf8(monkeypatch):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        if args == ["wsl.exe", "--version"]:
+            return SimpleNamespace(returncode=0, stdout="WSL version: 2.0\n", stderr="")
+        return SimpleNamespace(returncode=1, stdout="MISSING: partprobe e2fsck\n", stderr="")
+
+    monkeypatch.setattr(windows.subprocess, "run", fake_run)
+    backend = object.__new__(windows.WindowsBackend)
+    result = backend.preflight_expand()
+
+    assert result["ready"] is False
+    assert "partprobe e2fsck" in result["detail"]
+    assert len(calls) == 2
+    for _args, kwargs in calls:
+        assert kwargs["env"]["WSL_UTF8"] == "1"
+    check_script = calls[1][0][-1]
+    assert "for cmd in " in check_script
+    for tool in ("python3", "sfdisk", "partprobe", "blkid", "dumpe2fs", "e2fsck", "resize2fs", "mount", "umount"):
+        assert tool in check_script
+
+
+def test_windows_translate_wsl_path_ignores_stderr_warnings(monkeypatch):
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(
+            returncode=0,
+            stdout="/mnt/d/gitDatabase/mprc-sdforge/README.md\n",
+            stderr="wsl: 无法检测嵌套虚拟化支持，错误： ERROR_INVALID_DATA\n",
+        )
+
+    monkeypatch.setattr(windows.subprocess, "run", fake_run)
+    backend = object.__new__(windows.WindowsBackend)
+    translated = backend._translate_wsl_path(Path(r"D:\gitDatabase\mprc-sdforge\README.md"))
+
+    assert translated == "/mnt/d/gitDatabase/mprc-sdforge/README.md"
+    assert captured["kwargs"]["stderr"] == windows.subprocess.PIPE
+    assert captured["kwargs"]["env"]["WSL_UTF8"] == "1"
+
+
+def test_windows_clean_disk_text_strips_control_chars_and_spaces():
+    assert windows._clean_disk_text("\x01") == ""
+    assert windows._clean_disk_text(" SDHC \x00") == "SDHC"
+    assert windows._clean_disk_text("0000_1234.") == "0000_1234."
+
+
+def test_windows_stage_card_metadata_and_extent_merging():
+    import importlib.util
+    import sys
+    import sdcard_forge
+
+    helper_path = (
+        Path(sdcard_forge.__file__).parent
+        / "scripts"
+        / "windows_wsl_stage_card.py"
+    )
+    spec = importlib.util.spec_from_file_location("windows_wsl_stage_card_test", helper_path)
+    helper = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[spec.name] = helper
+    spec.loader.exec_module(helper)
+
+    sample_dump = """
+Group 0: (Blocks 0-32767)
+  Primary superblock at 0, Group descriptors at 1-4
+  Reserved GDT blocks at 5-10
+  Block bitmap at 11 (+11), Inode bitmap at 12 (+12)
+  Inode table at 13-20 (+13)
+Group 1: (Blocks 32768-65535)
+  Backup superblock at 32768, Group descriptors at 32769-32772
+  Block bitmap at 32780, Inode bitmap at 32781
+  Inode table at 32782-32790
+"""
+    part_off = 133120 * 512
+    ranges = helper.parse_ext4_metadata_ranges(sample_dump, part_off, 4096)
+    assert (part_off + 32768 * 4096, part_off + 32769 * 4096) in ranges
+    assert (part_off + 32782 * 4096, part_off + 32791 * 4096) in ranges
+
+    merged = helper.align_and_merge_extents(
+        [(0, 512), (4096, 8192), (1024 * 1024, 1024 * 1024 + 512)],
+        total_size=4 * 1024 * 1024,
+        alignment=4096,
+        merge_gap=65536,
+    )
+    assert merged == [(0, 8192), (1024 * 1024, 1024 * 1024 + 4096)]
+
+
+def test_windows_write_and_verify_staged_extents(monkeypatch):
+    import struct
+
+    disk_size = 1024 * 1024
+    fake_disk = bytearray(b"\xaa" * disk_size)
+    ext1_data = b"A" * 4096
+    ext2_data = b"Z" * 8192
+    ext1_off = 0
+    ext2_off = 65536
+
+    stream_payload = (
+        struct.pack("<QQ32s", ext1_off, len(ext1_data), hashlib.sha256(ext1_data).digest())
+        + ext1_data
+        + struct.pack("<QQ32s", ext2_off, len(ext2_data), hashlib.sha256(ext2_data).digest())
+        + ext2_data
+        + struct.pack("<QQ32s", 0, 0, b"\x00" * 32)
+    )
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = io.BytesIO(stream_payload)
+            self.stderr = io.BytesIO(b"")
+            self._rc = 0
+
+        def poll(self):
+            return self._rc
+
+        def wait(self):
+            return self._rc
+
+    class FakeKernel:
+        @staticmethod
+        def FlushFileBuffers(handle):
+            return True
+
+        @staticmethod
+        def CloseHandle(handle):
+            return True
+
+    target = Device(
+        id="windows:|1048576|SDHC",
+        path=r"\\.\PhysicalDrive2",
+        size=disk_size,
+        platform="windows",
+        bus="sd",
+        system_disk=False,
+    )
+    backend = object.__new__(windows.WindowsBackend)
+    backend.kernel32 = FakeKernel()
+    pos = {"value": 0}
+    monkeypatch.setattr(backend, "refresh_device", lambda identity: target)
+    monkeypatch.setattr(backend, "_lock_and_dismount_volumes", lambda dev: [])
+    monkeypatch.setattr(backend, "_release_volume_handles", lambda handles: None)
+    monkeypatch.setattr(backend, "_set_disk", lambda *a, **k: False)
+    monkeypatch.setattr(backend, "_powershell", lambda script: "")
+    monkeypatch.setattr(backend, "_open", lambda path: 999)
+    monkeypatch.setattr(backend, "_raw_size_handle", lambda h: disk_size)
+    monkeypatch.setattr(backend, "_seek", lambda h, p: pos.__setitem__("value", p))
+
+    def fake_write(h, buf, size):
+        start = pos["value"]
+        fake_disk[start : start + size] = bytes(buf[:size])
+        pos["value"] += size
+
+    def fake_read(h, buf, size):
+        start = pos["value"]
+        data = bytes(fake_disk[start : start + size])
+        pos["value"] += size
+        return data
+
+    monkeypatch.setattr(backend, "_write_buffer", fake_write)
+    monkeypatch.setattr(backend, "_read_buffer", fake_read)
+    monkeypatch.setattr(windows.subprocess, "Popen", lambda *a, **k: FakeProc())
+
+    logs = []
+    written = backend._write_and_verify_staged_extents(
+        target,
+        "/mnt/d/script.py",
+        "/var/tmp/sdforge-stage-x/manifest.json",
+        len(ext1_data) + len(ext2_data),
+        logs.append,
+    )
+    assert len(written) == 2
+    assert bytes(fake_disk[ext1_off : ext1_off + len(ext1_data)]) == ext1_data
+    assert bytes(fake_disk[ext2_off : ext2_off + len(ext2_data)]) == ext2_data
+    assert any("ALL_EXTENTS_READBACK_VERIFIED" in line for line in logs)
+
+
 def test_windows_install_tree_uses_wsl_mount_and_helper(monkeypatch, tmp_path):
     from sdcard_forge.tree import scan_tree
 

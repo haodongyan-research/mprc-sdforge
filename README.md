@@ -16,7 +16,7 @@
 
 1. **一台用于制卡的电脑（二选一）**
    - **Ubuntu / Linux 电脑（推荐，已完成真机全流程验证）**：需要 `sudo` 管理员权限、Python 3.10+、`rsync` / OpenSSH 以及 `util-linux / parted / fdisk / e2fsprogs`。
-   - **带有 WSL 2 的 Windows 10/11 电脑（实验性支持）**：需要 64 位 Windows、管理员权限 PowerShell、Python 3.10+、系统自带 OpenSSH（`scp`），以及已启用 **WSL 2** 的 Linux 发行版（用于执行 ext4 扩容和文件写入）。*注：目前 Windows 路径尚未完成真机验证，建议优先在 Ubuntu/Linux 环境下烧卡。*
+   - **带有 WSL 2 的 Windows 10/11 电脑（已完成真机制卡全流程验证）**：需要 64 位 Windows、管理员权限 PowerShell、Python 3.10+、系统自带 OpenSSH（`scp`），以及已启用 **WSL 2** 的 Linux 发行版（用于执行 ext4 扩容和文件写入；当读卡器不支持 `wsl --mount` 直通时，会自动回退到 WSL 2 `losetup` 环回镜像离线扩容与拷贝，再由 Windows 原生写盘并逐区间读回校验）。
    - *暂不支持 macOS。*
 2. **实验室服务器 `mprc23` 的 SSH 账号**
    - 3.66 GB 的系统镜像与 SPEC2017 切片存放在实验室服务器 `mprc23` 上，不放在 GitHub 仓库中。
@@ -61,7 +61,7 @@
 | 平台 | 烧录与读回校验 | ext4 扩容 | 验证状态 |
 | --- | --- | --- | --- |
 | Ubuntu/Linux | 原生块设备 I/O | `sfdisk` + `e2fsprogs` | 已在本地实际执行 |
-| Windows 10/11 | Windows 原生原始磁盘 I/O | WSL 2 原始磁盘桥接 | 已实现，仍需要 Windows 真机验证 |
+| Windows 10/11 | Windows 原生原始磁盘 I/O | WSL 2 原始磁盘桥接 / `losetup` 环回镜像回退 | 已在 Windows 11 + 内置 SD 卡槽完成全流程制卡与读回校验 |
 
 Linux 与 Windows 均可选择在扩容后追加目录复制；Windows 的复制步骤同样由
 WSL 2 执行，并需要与扩容相同的 Linux 工具。

@@ -17,17 +17,28 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$python = Get-Command py -ErrorAction SilentlyContinue
-if ($python) {
+function Test-PythonCommand {
+    param([string]$Exe, [string[]]$PrefixArgs = @())
+    $cmd = Get-Command $Exe -ErrorAction SilentlyContinue
+    if (-not $cmd) {
+        return $false
+    }
+    try {
+        & $cmd.Source @PrefixArgs -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" *> $null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+if (Test-PythonCommand -Exe 'py' -PrefixArgs @('-3')) {
     & py -3 -m venv "$root\.venv"
     & "$root\.venv\Scripts\python.exe" -m pip install --upgrade .
-} else {
-    $python = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $python) {
-        throw 'Python 3.10+ is required. Install it from python.org and retry.'
-    }
+} elseif (Test-PythonCommand -Exe 'python') {
     & python -m venv "$root\.venv"
     & "$root\.venv\Scripts\python.exe" -m pip install --upgrade .
+} else {
+    throw 'Python 3.10+ is required. Install it from python.org (or via: winget install Python.Python.3.12) and retry.'
 }
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

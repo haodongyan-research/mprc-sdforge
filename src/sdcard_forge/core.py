@@ -331,6 +331,18 @@ def flash_and_expand(
     journal.write({"image_sha256": actual_sha256})
     refreshed = backend.refresh_device(device.id)
     journal.write({"device_after_preflight": refreshed.to_dict()})
+    offline_probe = getattr(backend, "should_use_offline_stage", None)
+    offline_runner = getattr(backend, "flash_and_expand_offline", None)
+    if callable(offline_probe) and callable(offline_runner) and offline_probe(refreshed):
+        return offline_runner(
+            refreshed,
+            image_path,
+            actual_sha256,
+            journal,
+            copy_source=copy_source,
+            copy_destination=copy_destination,
+            copy_digest=copy_digest,
+        )
     journal.stage("flash")
     journal.log(f"Selected target: {refreshed.path} ({refreshed.id})")
     journal.log(f"Image SHA-256: {actual_sha256}")
