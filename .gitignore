@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+build/
+dist/
+*.egg-info/
+logs/
+*.log
+sdforge-runs/
+.ruff_cache/
+assets/
+sdforge.fetch.json
+
